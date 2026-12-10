@@ -348,9 +348,11 @@ void RenderWorld(const World& w, const iso::IsoCamera& cam, const Font& font,
     // Enemies
     for (const auto& e : w.enemies) {
         if (e.action == EnemyAction::DEAD) continue;
+        const Enemy* ep = &e;
         RenderItem item;
-        item.sortKey = iso::PainterSortKey(e.wx, e.wy, e.wz, 2);
-        item.draw = [&]() {
+        item.sortKey = iso::PainterSortKey(ep->wx, ep->wy, ep->wz, 2);
+        item.draw = [&, ep]() {
+            const Enemy& e = *ep;
             Vector2 foot = iso::WorldToScreen(e.wx, e.wy, e.wz, cam);
             bool flip = (e.facingX - e.facingY) < 0.0f;
             bool windup = (e.action == EnemyAction::WINDUP);
@@ -443,9 +445,11 @@ void RenderWorld(const World& w, const iso::IsoCamera& cam, const Font& font,
 
     // Particles
     for (const auto& p : w.particles) {
+        const AsciiParticle* pp = &p;
         RenderItem item;
-        item.sortKey = iso::PainterSortKey(p.wx, p.wy, p.wz, 3);
-        item.draw = [&]() {
+        item.sortKey = iso::PainterSortKey(pp->wx, pp->wy, pp->wz, 3);
+        item.draw = [&, pp]() {
+            const AsciiParticle& p = *pp;
             Vector2 pos = iso::WorldToScreen(p.wx, p.wy, p.wz, cam);
             char s[2] = { p.glyph, '\0' };
             Color c = p.color;

@@ -1,6 +1,7 @@
 #include "steam_net.hpp"
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 
@@ -21,13 +22,21 @@ bool SteamNetManager::Init() {
         return false;
     }
 
+    // Use ManualDispatch + flat C API so MinGW-w64 and MSVC share the exact same ABI
+    SteamAPI_ManualDispatch_Init();
+    m_steamPipe = SteamAPI_GetHSteamPipe();
     m_steamInitialized = true;
-    m_localSteamId = SteamUser()->GetSteamID().ConvertToUint64();
-    const char* persona = SteamFriends()->GetPersonaName();
+
+    ISteamUser* user = SteamAPI_SteamUser();
+    ISteamFriends* friends = SteamAPI_SteamFriends();
+    ISteamNetworkingUtils* netUtils = SteamAPI_SteamNetworkingUtils_SteamAPI();
+
+    m_localSteamId = user ? SteamAPI_ISteamUser_GetSteamID(user) : 0;
+    const char* persona = friends ? SteamAPI_ISteamFriends_GetPersonaName(friends) : nullptr;
     m_localName = (persona && persona[0]) ? persona : "Ashen Knight";
 
-    if (SteamNetworkingUtils()) {
-        SteamNetworkingUtils()->InitRelayNetworkAccess();
+    if (netUtils) {
+        SteamAPI_ISteamNetworkingUtils_InitRelayNetworkAccess(netUtils);
     }
 
     m_statusText = "Steam Ready (Solo)";
@@ -59,11 +68,13 @@ void SteamNetManager::HostPublicLobby(int maxPlayers) {
         m_statusText = "Cannot host: Steam not running";
         return;
     }
+    ISteamMatchmaking* mm = SteamAPI_SteamMatchmaking();
+    if (!mm) return;
+
     LeaveLobby();
     m_roomCode = GenerateRoomCode();
     m_statusText = "Creating public lobby...";
-    SteamAPICall_t hCall = SteamMatchmaking()->CreateLobby(k_ELobbyTypePublic, maxPlayers);
-    m_callLobbyCreated.Set(hCall, this, &SteamNetManager::OnLobbyCreated);
+    m_pendingLobbyCreate = SteamAPI_ISteamMatchmaking_CreateLobby(mm, k_ELobbyTypePublic, maxPlayers);
 }
 
 void SteamNetManager::JoinLobbyByCode(const std::string& code) {
@@ -71,6 +82,9 @@ void SteamNetManager::JoinLobbyByCode(const std::string& code) {
         m_statusText = "Cannot join: Steam not running";
         return;
     }
+    ISteamMatchmaking* mm = SteamAPI_SteamMatchmaking();
+    if (!mm) return;
+
     std::string upper;
     for (char c : code) {
         if (std::isalnum(static_cast<unsigned char>(c))) {
@@ -86,11 +100,10 @@ void SteamNetManager::JoinLobbyByCode(const std::string& code) {
     m_targetCode = upper;
     m_statusText = "Searching for code " + upper + "...";
 
-    SteamMatchmaking()->AddRequestLobbyListStringFilter("game", GAME_TAG, k_ELobbyComparisonEqual);
-    SteamMatchmaking()->AddRequestLobbyListStringFilter("room_code", upper.c_str(), k_ELobbyComparisonEqual);
-    SteamMatchmaking()->AddRequestLobbyListResultCountFilter(10);
-    SteamAPICall_t hCall = SteamMatchmaking()->RequestLobbyList();
-    m_callLobbyList.Set(hCall, this, &SteamNetManager::OnLobbyMatchList);
+    SteamAPI_ISteamMatchmaking_AddRequestLobbyListStringFilter(mm, "game", GAME_TAG, k_ELobbyComparisonEqual);
+    SteamAPI_ISteamMatchmaking_AddRequestLobbyListStringFilter(mm, "room_code", upper.c_str(), k_ELobbyComparisonEqual);
+    SteamAPI_ISteamMatchmaking_AddRequestLobbyListResultCountFilter(mm, 10);
+    m_pendingLobbyList = SteamAPI_ISteamMatchmaking_RequestLobbyList(mm);
 }
 
 void SteamNetManager::RefreshPublicLobbies() {
@@ -98,28 +111,33 @@ void SteamNetManager::RefreshPublicLobbies() {
         m_statusText = "Steam not running";
         return;
     }
+    ISteamMatchmaking* mm = SteamAPI_SteamMatchmaking();
+    if (!mm) return;
+
     m_searchingByCode = false;
     m_statusText = "Refreshing public lobbies...";
-    SteamMatchmaking()->AddRequestLobbyListStringFilter("game", GAME_TAG, k_ELobbyComparisonEqual);
-    SteamMatchmaking()->AddRequestLobbyListResultCountFilter(20);
-    SteamAPICall_t hCall = SteamMatchmaking()->RequestLobbyList();
-    m_callLobbyList.Set(hCall, this, &SteamNetManager::OnLobbyMatchList);
+    SteamAPI_ISteamMatchmaking_AddRequestLobbyListStringFilter(mm, "game", GAME_TAG, k_ELobbyComparisonEqual);
+    SteamAPI_ISteamMatchmaking_AddRequestLobbyListResultCountFilter(mm, 20);
+    m_pendingLobbyList = SteamAPI_ISteamMatchmaking_RequestLobbyList(mm);
 }
 
-void SteamNetManager::JoinLobbyDirect(CSteamID lobbyId) {
-    if (!m_steamInitialized || !lobbyId.IsValid()) return;
+void SteamNetManager::JoinLobbyDirect(uint64_t lobbyId) {
+    if (!m_steamInitialized || lobbyId == 0) return;
+    ISteamMatchmaking* mm = SteamAPI_SteamMatchmaking();
+    if (!mm) return;
+
     LeaveLobby();
     m_statusText = "Joining lobby...";
-    SteamAPICall_t hCall = SteamMatchmaking()->JoinLobby(lobbyId);
-    m_callLobbyEnter.Set(hCall, this, &SteamNetManager::OnLobbyEnter);
+    m_pendingLobbyEnter = SteamAPI_ISteamMatchmaking_JoinLobby(mm, lobbyId);
 }
 
 void SteamNetManager::LeaveLobby() {
     CloseNetworkSockets();
-    if (m_steamInitialized && m_currentLobby.IsValid()) {
-        SteamMatchmaking()->LeaveLobby(m_currentLobby);
+    ISteamMatchmaking* mm = m_steamInitialized ? SteamAPI_SteamMatchmaking() : nullptr;
+    if (mm && m_currentLobby != 0) {
+        SteamAPI_ISteamMatchmaking_LeaveLobby(mm, m_currentLobby);
     }
-    m_currentLobby = CSteamID();
+    m_currentLobby = 0;
     m_roomCode.clear();
     m_remoteKnights.clear();
     m_role = NetRole::OFFLINE_SOLO;
@@ -128,41 +146,47 @@ void SteamNetManager::LeaveLobby() {
     }
 }
 
-void SteamNetManager::OnLobbyCreated(LobbyCreated_t* pCallback, bool bIOFailure) {
+void SteamNetManager::OnLobbyCreated(const LobbyCreated_t* pCallback, bool bIOFailure) {
     if (bIOFailure || !pCallback || pCallback->m_eResult != k_EResultOK) {
         m_statusText = "Failed to create lobby";
         m_role = NetRole::OFFLINE_SOLO;
         return;
     }
 
-    m_currentLobby = CSteamID(pCallback->m_ulSteamIDLobby);
-    SteamMatchmaking()->SetLobbyData(m_currentLobby, "game", GAME_TAG);
-    SteamMatchmaking()->SetLobbyData(m_currentLobby, "room_code", m_roomCode.c_str());
-    SteamMatchmaking()->SetLobbyData(m_currentLobby, "host_name", m_localName.c_str());
+    ISteamMatchmaking* mm = SteamAPI_SteamMatchmaking();
+    m_currentLobby = pCallback->m_ulSteamIDLobby;
+    if (mm) {
+        SteamAPI_ISteamMatchmaking_SetLobbyData(mm, m_currentLobby, "game", GAME_TAG);
+        SteamAPI_ISteamMatchmaking_SetLobbyData(mm, m_currentLobby, "room_code", m_roomCode.c_str());
+        SteamAPI_ISteamMatchmaking_SetLobbyData(mm, m_currentLobby, "host_name", m_localName.c_str());
+    }
 
     m_role = NetRole::HOST;
     OpenHostListenSocket();
     m_statusText = "Hosting Public Lobby | CODE: " + m_roomCode;
 }
 
-void SteamNetManager::OnLobbyMatchList(LobbyMatchList_t* pCallback, bool bIOFailure) {
+void SteamNetManager::OnLobbyMatchList(const LobbyMatchList_t* pCallback, bool bIOFailure) {
     m_publicLobbies.clear();
     if (bIOFailure || !pCallback) {
         m_statusText = "Lobby search failed";
         return;
     }
 
+    ISteamMatchmaking* mm = SteamAPI_SteamMatchmaking();
+    if (!mm) return;
+
     uint32 count = pCallback->m_nLobbiesMatching;
     for (uint32 i = 0; i < count; ++i) {
-        CSteamID id = SteamMatchmaking()->GetLobbyByIndex(static_cast<int>(i));
+        uint64_t id = SteamAPI_ISteamMatchmaking_GetLobbyByIndex(mm, static_cast<int>(i));
         PublicLobbyInfo info;
         info.lobbyId = id;
-        const char* code = SteamMatchmaking()->GetLobbyData(id, "room_code");
-        const char* host = SteamMatchmaking()->GetLobbyData(id, "host_name");
+        const char* code = SteamAPI_ISteamMatchmaking_GetLobbyData(mm, id, "room_code");
+        const char* host = SteamAPI_ISteamMatchmaking_GetLobbyData(mm, id, "host_name");
         info.roomCode = code ? code : "";
         info.hostName = (host && host[0]) ? host : "Knight";
-        info.memberCount = SteamMatchmaking()->GetNumLobbyMembers(id);
-        info.maxMembers = SteamMatchmaking()->GetLobbyMemberLimit(id);
+        info.memberCount = SteamAPI_ISteamMatchmaking_GetNumLobbyMembers(mm, id);
+        info.maxMembers = SteamAPI_ISteamMatchmaking_GetLobbyMemberLimit(mm, id);
         m_publicLobbies.push_back(info);
     }
 
@@ -178,19 +202,20 @@ void SteamNetManager::OnLobbyMatchList(LobbyMatchList_t* pCallback, bool bIOFail
     }
 }
 
-void SteamNetManager::OnLobbyEnter(LobbyEnter_t* pCallback, bool bIOFailure) {
+void SteamNetManager::OnLobbyEnter(const LobbyEnter_t* pCallback, bool bIOFailure) {
     if (bIOFailure || !pCallback || pCallback->m_EChatRoomEnterResponse != k_EChatRoomEnterResponseSuccess) {
         m_statusText = "Failed to enter lobby";
         m_role = NetRole::OFFLINE_SOLO;
         return;
     }
 
-    m_currentLobby = CSteamID(pCallback->m_ulSteamIDLobby);
-    const char* code = SteamMatchmaking()->GetLobbyData(m_currentLobby, "room_code");
+    ISteamMatchmaking* mm = SteamAPI_SteamMatchmaking();
+    m_currentLobby = pCallback->m_ulSteamIDLobby;
+    const char* code = mm ? SteamAPI_ISteamMatchmaking_GetLobbyData(mm, m_currentLobby, "room_code") : nullptr;
     m_roomCode = code ? code : "??????";
 
-    CSteamID owner = SteamMatchmaking()->GetLobbyOwner(m_currentLobby);
-    if (owner.ConvertToUint64() == m_localSteamId) {
+    uint64_t owner = mm ? SteamAPI_ISteamMatchmaking_GetLobbyOwner(mm, m_currentLobby) : 0;
+    if (owner == m_localSteamId) {
         m_role = NetRole::HOST;
         OpenHostListenSocket();
         m_statusText = "Hosting Public Lobby | CODE: " + m_roomCode;
@@ -203,35 +228,35 @@ void SteamNetManager::OnLobbyEnter(LobbyEnter_t* pCallback, bool bIOFailure) {
 
 void SteamNetManager::OpenHostListenSocket() {
     CloseNetworkSockets();
-    ISteamNetworkingSockets* sockets = SteamNetworkingSockets();
+    ISteamNetworkingSockets* sockets = SteamAPI_SteamNetworkingSockets_SteamAPI();
     if (!sockets) return;
-    m_listenSocket = sockets->CreateListenSocketP2P(0, 0, nullptr);
-    m_pollGroup = sockets->CreatePollGroup();
+    m_listenSocket = SteamAPI_ISteamNetworkingSockets_CreateListenSocketP2P(sockets, 0, 0, nullptr);
+    m_pollGroup = SteamAPI_ISteamNetworkingSockets_CreatePollGroup(sockets);
 }
 
-void SteamNetManager::ConnectToHost(CSteamID hostId) {
+void SteamNetManager::ConnectToHost(uint64_t hostId) {
     CloseNetworkSockets();
-    ISteamNetworkingSockets* sockets = SteamNetworkingSockets();
+    ISteamNetworkingSockets* sockets = SteamAPI_SteamNetworkingSockets_SteamAPI();
     if (!sockets) return;
-    SteamNetworkingIdentity identity;
-    identity.SetSteamID(hostId);
-    m_hostConn = sockets->ConnectP2P(identity, 0, 0, nullptr);
+    SteamNetworkingIdentity identity{};
+    identity.SetSteamID64(hostId);
+    m_hostConn = SteamAPI_ISteamNetworkingSockets_ConnectP2P(sockets, identity, 0, 0, nullptr);
 }
 
 void SteamNetManager::CloseNetworkSockets() {
-    ISteamNetworkingSockets* sockets = m_steamInitialized ? SteamNetworkingSockets() : nullptr;
+    ISteamNetworkingSockets* sockets = m_steamInitialized ? SteamAPI_SteamNetworkingSockets_SteamAPI() : nullptr;
     if (sockets) {
         for (HSteamNetConnection c : m_clientConns) {
-            sockets->CloseConnection(c, 0, "Closing", false);
+            SteamAPI_ISteamNetworkingSockets_CloseConnection(sockets, c, 0, "Closing", false);
         }
         if (m_hostConn != k_HSteamNetConnection_Invalid) {
-            sockets->CloseConnection(m_hostConn, 0, "Leaving", false);
+            SteamAPI_ISteamNetworkingSockets_CloseConnection(sockets, m_hostConn, 0, "Leaving", false);
         }
         if (m_pollGroup != k_HSteamNetPollGroup_Invalid) {
-            sockets->DestroyPollGroup(m_pollGroup);
+            SteamAPI_ISteamNetworkingSockets_DestroyPollGroup(sockets, m_pollGroup);
         }
         if (m_listenSocket != k_HSteamListenSocket_Invalid) {
-            sockets->CloseListenSocket(m_listenSocket);
+            SteamAPI_ISteamNetworkingSockets_CloseListenSocket(sockets, m_listenSocket);
         }
     }
     m_clientConns.clear();
@@ -240,25 +265,25 @@ void SteamNetManager::CloseNetworkSockets() {
     m_listenSocket = k_HSteamListenSocket_Invalid;
 }
 
-void SteamNetManager::OnNetConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t* pInfo) {
-    ISteamNetworkingSockets* sockets = SteamNetworkingSockets();
+void SteamNetManager::OnNetConnectionStatusChanged(const SteamNetConnectionStatusChangedCallback_t* pInfo) {
+    ISteamNetworkingSockets* sockets = SteamAPI_SteamNetworkingSockets_SteamAPI();
     if (!sockets || !pInfo) return;
 
     if (m_role == NetRole::HOST) {
         if (pInfo->m_info.m_hListenSocket == m_listenSocket &&
             pInfo->m_info.m_eState == k_ESteamNetworkingConnectionState_Connecting) {
-            if (sockets->AcceptConnection(pInfo->m_hConn) == k_EResultOK) {
-                sockets->SetConnectionPollGroup(pInfo->m_hConn, m_pollGroup);
+            if (SteamAPI_ISteamNetworkingSockets_AcceptConnection(sockets, pInfo->m_hConn) == k_EResultOK) {
+                SteamAPI_ISteamNetworkingSockets_SetConnectionPollGroup(sockets, pInfo->m_hConn, m_pollGroup);
                 m_clientConns.push_back(pInfo->m_hConn);
             } else {
-                sockets->CloseConnection(pInfo->m_hConn, 0, nullptr, false);
+                SteamAPI_ISteamNetworkingSockets_CloseConnection(sockets, pInfo->m_hConn, 0, nullptr, false);
             }
         } else if (pInfo->m_info.m_eState == k_ESteamNetworkingConnectionState_ClosedByPeer ||
                    pInfo->m_info.m_eState == k_ESteamNetworkingConnectionState_ProblemDetectedLocally) {
             uint64_t peerId = pInfo->m_info.m_identityRemote.GetSteamID64();
             m_remoteKnights.erase(peerId);
             m_clientConns.erase(std::remove(m_clientConns.begin(), m_clientConns.end(), pInfo->m_hConn), m_clientConns.end());
-            sockets->CloseConnection(pInfo->m_hConn, 0, nullptr, false);
+            SteamAPI_ISteamNetworkingSockets_CloseConnection(sockets, pInfo->m_hConn, 0, nullptr, false);
         }
     } else if (m_role == NetRole::CLIENT) {
         if (pInfo->m_hConn == m_hostConn) {
@@ -271,22 +296,64 @@ void SteamNetManager::OnNetConnectionStatusChanged(SteamNetConnectionStatusChang
     }
 }
 
+void SteamNetManager::ProcessManualCallbacks() {
+    SteamAPI_ManualDispatch_RunFrame(m_steamPipe);
+    CallbackMsg_t callback{};
+    while (SteamAPI_ManualDispatch_GetNextCallback(m_steamPipe, &callback)) {
+        if (callback.m_iCallback == SteamAPICallCompleted_t::k_iCallback) {
+            const auto* pCallCompleted = reinterpret_cast<const SteamAPICallCompleted_t*>(callback.m_pubParam);
+            if (pCallCompleted->m_hAsyncCall == m_pendingLobbyCreate &&
+                pCallCompleted->m_iCallback == LobbyCreated_t::k_iCallback) {
+                LobbyCreated_t res{};
+                bool bFailed = false;
+                if (SteamAPI_ManualDispatch_GetAPICallResult(m_steamPipe, pCallCompleted->m_hAsyncCall,
+                        &res, sizeof(res), LobbyCreated_t::k_iCallback, &bFailed)) {
+                    OnLobbyCreated(&res, bFailed);
+                }
+                m_pendingLobbyCreate = k_uAPICallInvalid;
+            } else if (pCallCompleted->m_hAsyncCall == m_pendingLobbyList &&
+                       pCallCompleted->m_iCallback == LobbyMatchList_t::k_iCallback) {
+                LobbyMatchList_t res{};
+                bool bFailed = false;
+                if (SteamAPI_ManualDispatch_GetAPICallResult(m_steamPipe, pCallCompleted->m_hAsyncCall,
+                        &res, sizeof(res), LobbyMatchList_t::k_iCallback, &bFailed)) {
+                    OnLobbyMatchList(&res, bFailed);
+                }
+                m_pendingLobbyList = k_uAPICallInvalid;
+            } else if (pCallCompleted->m_hAsyncCall == m_pendingLobbyEnter &&
+                       pCallCompleted->m_iCallback == LobbyEnter_t::k_iCallback) {
+                LobbyEnter_t res{};
+                bool bFailed = false;
+                if (SteamAPI_ManualDispatch_GetAPICallResult(m_steamPipe, pCallCompleted->m_hAsyncCall,
+                        &res, sizeof(res), LobbyEnter_t::k_iCallback, &bFailed)) {
+                    OnLobbyEnter(&res, bFailed);
+                }
+                m_pendingLobbyEnter = k_uAPICallInvalid;
+            }
+        } else if (callback.m_iCallback == SteamNetConnectionStatusChangedCallback_t::k_iCallback) {
+            const auto* pInfo = reinterpret_cast<const SteamNetConnectionStatusChangedCallback_t*>(callback.m_pubParam);
+            OnNetConnectionStatusChanged(pInfo);
+        }
+        SteamAPI_ManualDispatch_FreeLastCallback(m_steamPipe);
+    }
+}
+
 void SteamNetManager::Update() {
     if (!m_steamInitialized) return;
-    SteamAPI_RunCallbacks();
+    ProcessManualCallbacks();
 
-    ISteamNetworkingSockets* sockets = SteamNetworkingSockets();
+    ISteamNetworkingSockets* sockets = SteamAPI_SteamNetworkingSockets_SteamAPI();
     if (!sockets) return;
 
     SteamNetworkingMessage_t* msgs[32];
     if (m_role == NetRole::HOST && m_pollGroup != k_HSteamNetPollGroup_Invalid) {
-        int n = sockets->ReceiveMessagesOnPollGroup(m_pollGroup, msgs, 32);
+        int n = SteamAPI_ISteamNetworkingSockets_ReceiveMessagesOnPollGroup(sockets, m_pollGroup, msgs, 32);
         for (int i = 0; i < n; ++i) {
             HandlePacket(static_cast<const uint8_t*>(msgs[i]->m_pData), msgs[i]->m_cbSize, msgs[i]->m_conn);
             msgs[i]->Release();
         }
     } else if (m_role == NetRole::CLIENT && m_hostConn != k_HSteamNetConnection_Invalid) {
-        int n = sockets->ReceiveMessagesOnConnection(m_hostConn, msgs, 32);
+        int n = SteamAPI_ISteamNetworkingSockets_ReceiveMessagesOnConnection(sockets, m_hostConn, msgs, 32);
         for (int i = 0; i < n; ++i) {
             HandlePacket(static_cast<const uint8_t*>(msgs[i]->m_pData), msgs[i]->m_cbSize, msgs[i]->m_conn);
             msgs[i]->Release();
@@ -317,12 +384,12 @@ void SteamNetManager::HandlePacket(const uint8_t* data, uint32_t size, HSteamNet
         rk.maxHp = pkt.maxHp;
         rk.action = static_cast<game::KnightAction>(pkt.action);
 
-        // If we are host, relay this player state to other clients
-        if (m_role == NetRole::HOST && SteamNetworkingSockets()) {
+        ISteamNetworkingSockets* sockets = SteamAPI_SteamNetworkingSockets_SteamAPI();
+        if (m_role == NetRole::HOST && sockets) {
             for (HSteamNetConnection c : m_clientConns) {
                 if (c != fromConn) {
-                    SteamNetworkingSockets()->SendMessageToConnection(c, &pkt, sizeof(pkt),
-                        k_nSteamNetworkingSend_UnreliableNoNagle, nullptr);
+                    SteamAPI_ISteamNetworkingSockets_SendMessageToConnection(
+                        sockets, c, &pkt, sizeof(pkt), k_nSteamNetworkingSend_UnreliableNoNagle, nullptr);
                 }
             }
         }
@@ -352,15 +419,15 @@ void SteamNetManager::HandlePacket(const uint8_t* data, uint32_t size, HSteamNet
 }
 
 void SteamNetManager::BroadcastRaw(const void* data, uint32_t size, int sendFlags) {
-    ISteamNetworkingSockets* sockets = m_steamInitialized ? SteamNetworkingSockets() : nullptr;
+    ISteamNetworkingSockets* sockets = m_steamInitialized ? SteamAPI_SteamNetworkingSockets_SteamAPI() : nullptr;
     if (!sockets) return;
 
     if (m_role == NetRole::HOST) {
         for (HSteamNetConnection c : m_clientConns) {
-            sockets->SendMessageToConnection(c, data, size, sendFlags, nullptr);
+            SteamAPI_ISteamNetworkingSockets_SendMessageToConnection(sockets, c, data, size, sendFlags, nullptr);
         }
     } else if (m_role == NetRole::CLIENT && m_hostConn != k_HSteamNetConnection_Invalid) {
-        sockets->SendMessageToConnection(m_hostConn, data, size, sendFlags, nullptr);
+        SteamAPI_ISteamNetworkingSockets_SendMessageToConnection(sockets, m_hostConn, data, size, sendFlags, nullptr);
     }
 }
 

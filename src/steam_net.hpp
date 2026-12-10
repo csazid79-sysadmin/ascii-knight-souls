@@ -4,9 +4,7 @@
 #include <vector>
 #include <unordered_map>
 #include "steam/steam_api.h"
-#include "steam/isteammatchmaking.h"
-#include "steam/isteamnetworkingsockets.h"
-#include "steam/isteamnetworkingutils.h"
+#include "steam/steam_api_flat.h"
 #include "combat.hpp"
 
 namespace net {
@@ -66,7 +64,7 @@ struct PktBonfireRest {
 #pragma pack(pop)
 
 struct PublicLobbyInfo {
-    CSteamID lobbyId;
+    uint64_t lobbyId = 0;
     std::string roomCode;
     std::string hostName;
     int memberCount = 0;
@@ -93,7 +91,7 @@ public:
     void HostPublicLobby(int maxPlayers = 4);
     void JoinLobbyByCode(const std::string& code);
     void RefreshPublicLobbies();
-    void JoinLobbyDirect(CSteamID lobbyId);
+    void JoinLobbyDirect(uint64_t lobbyId);
     void LeaveLobby();
 
     const std::vector<PublicLobbyInfo>& GetPublicLobbies() const { return m_publicLobbies; }
@@ -121,30 +119,30 @@ public:
 private:
     static std::string GenerateRoomCode();
     void OpenHostListenSocket();
-    void ConnectToHost(CSteamID hostId);
+    void ConnectToHost(uint64_t hostId);
     void CloseNetworkSockets();
     void HandlePacket(const uint8_t* data, uint32_t size, HSteamNetConnection fromConn);
     void BroadcastRaw(const void* data, uint32_t size, int sendFlags);
 
-    // Steam CallResults
-    CCallResult<SteamNetManager, LobbyCreated_t> m_callLobbyCreated;
-    CCallResult<SteamNetManager, LobbyMatchList_t> m_callLobbyList;
-    CCallResult<SteamNetManager, LobbyEnter_t> m_callLobbyEnter;
-
-    void OnLobbyCreated(LobbyCreated_t* pCallback, bool bIOFailure);
-    void OnLobbyMatchList(LobbyMatchList_t* pCallback, bool bIOFailure);
-    void OnLobbyEnter(LobbyEnter_t* pCallback, bool bIOFailure);
-
-    STEAM_CALLBACK(SteamNetManager, OnNetConnectionStatusChanged, SteamNetConnectionStatusChangedCallback_t);
+    void ProcessManualCallbacks();
+    void OnLobbyCreated(const LobbyCreated_t* pCallback, bool bIOFailure);
+    void OnLobbyMatchList(const LobbyMatchList_t* pCallback, bool bIOFailure);
+    void OnLobbyEnter(const LobbyEnter_t* pCallback, bool bIOFailure);
+    void OnNetConnectionStatusChanged(const SteamNetConnectionStatusChangedCallback_t* pInfo);
 
     bool m_steamInitialized = false;
+    HSteamPipe m_steamPipe = 0;
     NetRole m_role = NetRole::OFFLINE_SOLO;
     uint64_t m_localSteamId = 0;
     std::string m_localName = "Ashen Knight";
     std::string m_statusText = "Offline (Solo)";
     std::string m_roomCode;
 
-    CSteamID m_currentLobby;
+    uint64_t m_currentLobby = 0;
+    SteamAPICall_t m_pendingLobbyCreate = k_uAPICallInvalid;
+    SteamAPICall_t m_pendingLobbyList = k_uAPICallInvalid;
+    SteamAPICall_t m_pendingLobbyEnter = k_uAPICallInvalid;
+
     bool m_searchingByCode = false;
     std::string m_targetCode;
     std::vector<PublicLobbyInfo> m_publicLobbies;
